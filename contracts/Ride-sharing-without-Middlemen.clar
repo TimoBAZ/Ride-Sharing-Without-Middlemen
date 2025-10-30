@@ -11,6 +11,7 @@
 (define-constant ERR_INVALID_RIDER (err u108))
 (define-constant ERR_RIDE_EXPIRED (err u109))
 (define-constant ERR_CANNOT_CANCEL (err u110))
+(define-constant ERR_INVALID_LIMIT (err u111))
 
 (define-constant RIDE_STATUS_OPEN u1)
 (define-constant RIDE_STATUS_ACCEPTED u2)
@@ -51,6 +52,26 @@
 (define-map ride-escrow uint {
     amount: uint,
     released: bool
+})
+
+(define-map driver-earnings principal {
+    total-earned: uint,
+    platform-fees-paid: uint,
+    completed-rides: uint
+})
+
+(define-map rider-history principal {
+    total-spent: uint,
+    completed-rides: uint
+})
+
+(define-map ride-records {user: principal, ride-id: uint} {
+    fare: uint,
+    earnings: uint,
+    platform-fee: uint,
+    completed-at: uint,
+    other-party: principal,
+    role: (string-ascii 10)
 })
 
 (define-public (register-driver (name (string-ascii 50)) (vehicle (string-ascii 50)))
@@ -188,10 +209,15 @@
     (let ((ride (unwrap! (map-get? rides ride-id) ERR_RIDE_NOT_FOUND))
           (escrow (unwrap! (map-get? ride-escrow ride-id) ERR_RIDE_NOT_FOUND))
           (driver (unwrap! (get driver ride) ERR_INVALID_DRIVER))
+          (rider (get rider ride))
           (platform-fee (/ (* (get fare ride) (var-get platform-fee-percent)) u10000))
-          (driver-payment (- (get fare ride) platform-fee)))
+          (driver-payment (- (get fare ride) platform-fee))
+          (current-height u1))
         (asserts! (not (get released escrow)) ERR_RIDE_ALREADY_COMPLETED)
         (try! (as-contract (stx-transfer? driver-payment tx-sender driver)))
+        (record-driver-earnings driver driver-payment platform-fee current-height)
+        (record-rider-spend rider (get fare ride) current-height)
+        (record-ride-history ride-id driver rider driver-payment platform-fee (get fare ride) current-height)
         (map-set ride-escrow ride-id (merge escrow { released: true }))
         (ok true)
     )
@@ -273,4 +299,57 @@
                 count)
         count
     )
+)
+
+(define-private (record-driver-earnings (driver principal) (payment uint) (fee uint) (timestamp uint))
+    (let ((current-earnings (default-to {total-earned: u0, platform-fees-paid: u0, completed-rides: u0} (map-get? driver-earnings driver))))
+        (map-set driver-earnings driver {
+            total-earned: (+ (get total-earned current-earnings) payment),
+            platform-fees-paid: (+ (get platform-fees-paid current-earnings) fee),
+            completed-rides: (+ (get completed-rides current-earnings) u1)
+        })
+    )
+)
+
+(define-private (record-rider-spend (rider principal) (fare uint) (timestamp uint))
+    (let ((current-history (default-to {total-spent: u0, completed-rides: u0} (map-get? rider-history rider))))
+        (map-set rider-history rider {
+            total-spent: (+ (get total-spent current-history) fare),
+            completed-rides: (+ (get completed-rides current-history) u1)
+        })
+    )
+)
+
+(define-private (record-ride-history (ride-id uint) (driver principal) (rider principal) (payment uint) (fee uint) (fare uint) (timestamp uint))
+    (begin
+        (map-set ride-records {user: driver, ride-id: ride-id} {
+            fare: fare,
+            earnings: payment,
+            platform-fee: fee,
+            completed-at: timestamp,
+            other-party: rider,
+            role: "driver"
+        })
+        (map-set ride-records {user: rider, ride-id: ride-id} {
+            fare: fare,
+            earnings: u0,
+            platform-fee: u0,
+            completed-at: timestamp,
+            other-party: driver,
+            role: "rider"
+        })
+        true
+    )
+)
+
+(define-read-only (get-driver-earnings (driver principal))
+    (map-get? driver-earnings driver)
+)
+
+(define-read-only (get-rider-history (rider principal))
+    (map-get? rider-history rider)
+)
+
+(define-read-only (get-ride-record (user principal) (ride-id uint))
+    (map-get? ride-records {user: user, ride-id: ride-id})
 )
